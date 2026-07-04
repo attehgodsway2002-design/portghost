@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# portghost — zero-config local dev router for WSL2.
+set -euo pipefail
+
+PG_HOME="${PORTGHOST_HOME:-$HOME/.portghost}"
+STATE="$PG_HOME/state.json"
+SITES_DIR="$PG_HOME/sites-enabled"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LIB_DIR="${PORTGHOST_LIB_DIR:-/usr/local/lib/portghost}"
+CADDY_CONTAINER="portghost-caddy"
+NETWORK="portghost"
+ADMIN_API="http://localhost:2019"
+
+if [[ ! -f "$LIB_DIR/detect.sh" ]]; then
+    LIB_DIR="$SCRIPT_DIR/../lib"
+fi
+
+if [[ ! -f "$LIB_DIR/detect.sh" ]]; then
+    echo "portghost: could not find lib/detect.sh."
+    echo "Install PortGhost with install.sh or set PORTGHOST_LIB_DIR to the repo lib path."
+    exit 1
+fi
+
+# shellcheck source=lib/detect.sh
+source "$LIB_DIR/detect.sh"
+
+# ---------- helpers ----------
+
+sanitize_name() {
+	basename "$PWD" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g'
+}
+
+state_init() {
+	[[ -f "$STATE" ]] || echo '{}' > "$STATE"
+}
+
+state_set() {
+	local name="$1" path="$2" container="$3" port="$4" domain="$5"
+	local tmp; tmp="$(mktemp)"
+	jq --arg n "$name" --arg p "$path" --arg c "$container" --arg pt "$port" \
+	   --arg d "$domain" --argjson t "$(date +%s)" \
+	   '.[$n] = {path: $p, container: $c, port: $pt, domain: $d, last_used: $t, created: (.[$n].created // $t)}' \
+	   "$STATE" > "$tmp" && mv "$tmp" "$STATE"
+}
+
+state_touch() {
+	local name="$1"
+	local tmp; tmp="$(mktemp)"
+	jq --arg n "$name" --argjson t "$(date +%s)" '.[$n].last_used = $t' "$STATE" > "$tmp" && mv "$tmp" "$STATE"
+}
+
+state_remove() {
+	local name="$1"
+	local tmp; tmp="$(mktemp)"
+	jq --arg n "$name" 'del(.[$n])' "$STATE" > "$tmp" && mv "$tmp" "$STATE"
+}
+
+caddy_reload() {
+	docker exec "$CADDY_CONTAINER" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+}
+
+write_site() {
+	local name="$1" domain="$2" container="$3" port="$4"
+	cat > "$SITES_DIR/$name.caddy" <<-EOF
+	$domain {
+		import portghost_tls
+		log {
+			output file /var/log/caddy/$name.log
+			format json
+		}
+		reverse_proxy $container:$port
+	}
+	EOF
+}
+
+# ---------- commands ----------
+
+cmd_up() {
+	state_init
+	local name domain container
+	name="$(sanitize_name)"
+	domain="$name.local"
+	container="portghost-$name"
+
+	if docker ps --format '{{.Names}}' | grep -qx "$container"; then
+		state_touch "$name"
+		echo "👻 $name already running -> https://$domain"
+		return 0
+	fi
+	# clean up a stopped container with the same name, if any
+	docker rm -f "$container" >/dev/null 2>&1 || true
+
+	detect_stack   # sets STACK IMAGE INSTALL_CMD START_CMD PORT
+
+	echo "👻 detected stack: $STACK (port $PORT)"
+
+	if [[ "$STACK" == "docker" ]]; then
+		echo "👻 building image from Dockerfile..."
+		docker build -q -t "portghost/$name" . >/dev/null
+		docker run -d --name "$container" --network "$NETWORK" \
+			-v "$PWD":/app "portghost/$name" >/dev/null
+	else
+		docker run -d --name "$container" --network "$NETWORK" \
+			-v "$PWD":/app -w /app "$IMAGE" \
+			sh -c "$INSTALL_CMD && $START_CMD" >/dev/null
+	fi
+
+	write_site "$name" "$domain" "$container" "$PORT"
+	caddy_reload
+	state_set "$name" "$PWD" "$container" "$PORT" "$domain"
+
+	echo "✅ $name -> https://$domain"
+}
+
+cmd_down() {
+	state_init
+	local name="${1:-$(sanitize_name)}"
+	local container="portghost-$name"
+
+	docker rm -f "$container" >/dev/null 2>&1 || true
+	rm -f "$SITES_DIR/$name.caddy"
+	caddy_reload 2>/dev/null || true
+	state_remove "$name"
+
+	echo "💀 $name stopped and removed"
+}
+
+cmd_ls() {
+	state_init
+	local now; now=$(date +%s)
+	printf "%-20s %-25s %-10s %s\n" "NAME" "DOMAIN" "STATUS" "IDLE"
+	jq -r 'to_entries[] | "\(.key) \(.value.domain) \(.value.last_used)"' "$STATE" | \
+	while read -r name domain last_used; do
+		local container="portghost-$name"
+		local status="stopped"
+		docker ps --format '{{.Names}}' | grep -qx "$container" && status="running"
+		local idle=$(( now - last_used ))
+		printf "%-20s %-25s %-10s %sm\n" "$name" "$domain" "$status" "$(( idle / 60 ))"
+	done
+}
+
+cmd_logs() {
+	local name="${1:-$(sanitize_name)}"
+	docker logs -f "portghost-$name"
+}
+
+cmd_doctor() {
+	echo "portghost doctor"
+	command -v docker >/dev/null 2>&1 && echo "  [ok] docker" || echo "  [FAIL] docker not found"
+	command -v jq >/dev/null 2>&1 && echo "  [ok] jq" || echo "  [FAIL] jq not found"
+	command -v mkcert >/dev/null 2>&1 && echo "  [ok] mkcert" || echo "  [FAIL] mkcert not found"
+	docker network inspect "$NETWORK" >/dev/null 2>&1 && echo "  [ok] docker network '$NETWORK'" || echo "  [FAIL] docker network missing"
+	docker ps --format '{{.Names}}' | grep -qx "$CADDY_CONTAINER" && echo "  [ok] caddy container running" || echo "  [FAIL] caddy container not running"
+	crontab -l 2>/dev/null | grep -q janitor.sh && echo "  [ok] janitor cron job installed" || echo "  [FAIL] janitor cron job missing"
+}
+
+cmd_help() {
+	cat <<-EOF
+	portghost v1.0 — zero-config local dev for WSL2
+
+	Usage:
+	  portghost up              start (or resume) the project in \$PWD
+	  portghost down [name]     stop a project (defaults to \$PWD's project)
+	  portghost ls               list all known projects and their status
+	  portghost logs [name]     tail container logs
+	  portghost doctor           check that everything is installed correctly
+	EOF
+}
+
+main() {
+	local cmd="${1:-help}"; shift || true
+	case "$cmd" in
+		up)     cmd_up "$@" ;;
+		down)   cmd_down "$@" ;;
+		ls|status|list) cmd_ls "$@" ;;
+		logs)   cmd_logs "$@" ;;
+		doctor) cmd_doctor "$@" ;;
+		help|-h|--help) cmd_help ;;
+		*) echo "unknown command: $cmd" >&2; cmd_help; exit 1 ;;
+	esac
+}
+
+main "$@"

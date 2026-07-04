@@ -1,0 +1,16 @@
+{
+	# Admin API lets `portghost` push/reload config without you touching this file.
+	admin 0.0.0.0:2019
+	# We hand Caddy real certs via mkcert ourselves — don't let it try ACME/Let's Encrypt.
+	auto_https off
+}
+
+# Reusable TLS block. mkcert's wildcard cert covers *.local, so every
+# project reuses the same pair — no per-project cert generation needed.
+(portghost_tls) {
+	tls /certs/wildcard.pem /certs/wildcard-key.pem
+}
+
+# Every `portghost up` drops one file in sites-enabled/. This line is the
+# only reason new projects show up without editing this Caddyfile by hand.
+import /etc/caddy/sites-enabled/*.caddy
